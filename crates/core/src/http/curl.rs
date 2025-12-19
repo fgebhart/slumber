@@ -8,16 +8,19 @@ use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use slumber_template::StreamSource;
 use std::borrow::Cow;
 
+pub(crate) const CURL_CMD_CHAR_LIMIT_MULTILINE_AFTER: usize = 100;
 /// Builder pattern for constructing cURL commands from a recipe
 pub struct CurlBuilder {
-    /// Command arguments. Built up as a list then joined into a string
-    command: Vec<Cow<'static, str>>,
+    /// Command argument groups. Each group represents a logical unit (e.g., a
+    /// flag and its value) that will be joined on a single line. Groups are
+    /// then joined with backslash continuations for readability.
+    groups: Vec<Vec<Cow<'static, str>>>,
 }
 
 impl CurlBuilder {
     /// Start building a new cURL command for an HTTP method
     pub fn new(method: HttpMethod) -> Self {
-        let mut slf = Self { command: vec![] };
+        let mut slf = Self { groups: vec![] };
         slf.push(["curl".into(), format!("-X{method}").into()]);
         slf
     }
@@ -121,7 +124,9 @@ impl CurlBuilder {
                 self.push(["--data".into(), format!("'{body}'").into()]);
             }
             RenderedBody::Json(json) => {
-                self.push(["--json".into(), format!("'{json}'").into()]);
+                // Pretty-print the JSON for better readability
+                let pretty_json = prettify_json(&json);
+                self.push(["--json".into(), format!("'{pretty_json}'").into()]);
             }
             // Use the first-class form support where possible
             RenderedBody::FormUrlencoded(form) => {
@@ -156,15 +161,33 @@ impl CurlBuilder {
         Ok(self)
     }
 
-    /// Finalize and return the command
+    /// Finalize and return the command. Uses multiline format with backslash
+    /// continuations for long commands (> 120 chars) for better readability.
     pub fn build(self) -> String {
-        self.command.join(" ")
+        let groups: Vec<String> =
+            self.groups.into_iter().map(|g| g.join(" ")).collect();
+
+        // Build single-line version first
+        let single_line = groups.join(" ");
+
+        // Use multiline only if the command exceeds the threshold
+        if single_line.len() > CURL_CMD_CHAR_LIMIT_MULTILINE_AFTER {
+            groups.join(" \\\n  ")
+        } else {
+            single_line
+        }
     }
 
-    /// Push arguments onto the list
+    /// Push a group of arguments onto the list. Each group will be rendered
+    /// on its own line in the output.
     fn push<const N: usize>(&mut self, arguments: [Cow<'static, str>; N]) {
-        self.command.extend(arguments);
+        self.groups.push(arguments.into());
     }
+}
+
+/// Pretty-print a JSON value for better readability
+fn prettify_json(json: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(json).unwrap_or_else(|_| json.to_string())
 }
 
 /// Convert bytes to text, or return an error if it's not UTF-8
